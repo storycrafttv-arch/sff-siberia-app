@@ -2,12 +2,13 @@
 import React, { useEffect, useMemo, useState } from "react";
 
 const API = "https://sff-siberia.ru/wp-json";
+
 const LOGO =
   "https://sff-siberia.ru/wp-content/uploads/2025/09/cropped-sff_9-400x400.png";
 
-const MAX_URL = "https://max.ru/moosffsibir";
-const VK_URL = "https://vk.com/sffsiberia";
 const SITE_URL = "https://sff-siberia.ru/";
+const VK_URL = "https://vk.com/sffsiberia";
+const MAX_URL = "https://max.ru/moosffsibir";
 const VIDEO_CHANNEL = "https://live.vkvideo.ru/channel33566207";
 
 const TZ = "Asia/Krasnoyarsk";
@@ -23,7 +24,11 @@ const MENU = [
 
 async function getData(path) {
   const response = await fetch(`${API}${path}`);
-  if (!response.ok) throw new Error("Ошибка загрузки");
+
+  if (!response.ok) {
+    throw new Error("Ошибка загрузки");
+  }
+
   return response.json();
 }
 
@@ -49,9 +54,30 @@ function parseMatchDate(value) {
   return new Date(hasTimezone ? date : `${date}+07:00`);
 }
 
+function getDateKey(value) {
+  const date = parseMatchDate(value);
+
+  if (!date || isNaN(date.getTime())) return "";
+
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(date);
+
+  const get = type =>
+    parts.find(part => part.type === type)?.value;
+
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
 function dateFormat(value) {
   const date = parseMatchDate(value);
-  if (!date || isNaN(date.getTime())) return "Дата уточняется";
+
+  if (!date || isNaN(date.getTime())) {
+    return "Дата уточняется";
+  }
 
   return date.toLocaleDateString("ru-RU", {
     day: "numeric",
@@ -62,6 +88,7 @@ function dateFormat(value) {
 
 function timeFormat(value) {
   const date = parseMatchDate(value);
+
   if (!date || isNaN(date.getTime())) return "";
 
   return date.toLocaleTimeString("ru-RU", {
@@ -72,7 +99,9 @@ function timeFormat(value) {
 }
 
 function getTeamIds(event) {
-  if (Array.isArray(event.teams)) return event.teams;
+  if (Array.isArray(event.teams)) {
+    return event.teams;
+  }
 
   if (event.teams && typeof event.teams === "object") {
     return Object.values(event.teams);
@@ -86,12 +115,20 @@ function getRawScore(event, id) {
     event.main_results?.[id] ??
     event.results?.[id];
 
-  if (result === undefined || result === null || result === "") {
+  if (
+    result === undefined ||
+    result === null ||
+    result === ""
+  ) {
     return null;
   }
 
   if (typeof result === "object") {
-    const score = result.goals ?? result.score ?? result.value;
+    const score =
+      result.goals ??
+      result.score ??
+      result.value;
+
     return score === undefined || score === "" ? null : score;
   }
 
@@ -116,7 +153,10 @@ function getMatchStatus(event) {
   const difference = Date.now() - start.getTime();
 
   if (difference < 0) return "upcoming";
-  if (difference < MATCH_DURATION) return "live";
+
+  if (difference < MATCH_DURATION) {
+    return "live";
+  }
 
   return "waiting";
 }
@@ -128,44 +168,124 @@ function App() {
   const [teams, setTeams] = useState([]);
   const [tables, setTables] = useState([]);
   const [news, setNews] = useState([]);
+  const [mediaUrls, setMediaUrls] = useState({});
 
   const [eventsLoading, setEventsLoading] = useState(true);
   const [tablesLoading, setTablesLoading] = useState(true);
   const [newsLoading, setNewsLoading] = useState(true);
 
-  const [error, setError] = useState("");
-
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
+  const [selectedDate, setSelectedDate] = useState("");
+
+  const [error, setError] = useState("");
 
   useEffect(() => {
-    getData("/sportspress/v2/events?per_page=100")
-      .then(data => setEvents(Array.isArray(data) ? data : []))
-      .catch(() => setError("Не удалось загрузить матчи."))
-      .finally(() => setEventsLoading(false));
+    let cancelled = false;
 
+    // Матчи загружаются отдельно
+    getData("/sportspress/v2/events?per_page=100")
+      .then(data => {
+        if (!cancelled) {
+          setEvents(Array.isArray(data) ? data : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setError("Не удалось загрузить матчи.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setEventsLoading(false);
+      });
+
+    // Команды и их логотипы
     getData("/sportspress/v2/teams?per_page=100")
-      .then(data => setTeams(Array.isArray(data) ? data : []))
+      .then(async data => {
+        if (cancelled) return;
+
+        const list = Array.isArray(data) ? data : [];
+        setTeams(list);
+
+        const ids = [
+          ...new Set(
+            list
+              .map(team => Number(team.featured_media))
+              .filter(id => id > 0)
+          )
+        ];
+
+        if (!ids.length) return;
+
+        // WordPress ограничивает количество элементов запроса
+        const batches = [];
+
+        for (let i = 0; i < ids.length; i += 50) {
+          batches.push(ids.slice(i, i + 50));
+        }
+
+        const allMedia = await Promise.all(
+          batches.map(batch =>
+            getData(
+              `/wp/v2/media?include=${batch.join(",")}&per_page=100`
+            ).catch(() => [])
+          )
+        );
+
+        if (cancelled) return;
+
+        const urls = {};
+
+        allMedia.flat().forEach(item => {
+          if (item.source_url) {
+            urls[item.id] = item.source_url;
+          }
+        });
+
+        setMediaUrls(urls);
+      })
       .catch(() => {});
 
+    // Турнирные таблицы
     getData("/sportspress/v2/tables?per_page=100")
-      .then(data => setTables(Array.isArray(data) ? data : []))
+      .then(data => {
+        if (!cancelled) {
+          setTables(Array.isArray(data) ? data : []);
+        }
+      })
       .catch(() => {})
-      .finally(() => setTablesLoading(false));
+      .finally(() => {
+        if (!cancelled) setTablesLoading(false);
+      });
 
+    // Новости
     getData("/wp/v2/posts?per_page=10")
-      .then(data => setNews(Array.isArray(data) ? data : []))
+      .then(data => {
+        if (!cancelled) {
+          setNews(Array.isArray(data) ? data : []);
+        }
+      })
       .catch(() => {})
-      .finally(() => setNewsLoading(false));
+      .finally(() => {
+        if (!cancelled) setNewsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const teamMap = useMemo(
-    () => Object.fromEntries(teams.map(team => [team.id, team])),
-    [teams]
-  );
+  const teamMap = useMemo(() => {
+    return Object.fromEntries(
+      teams.map(team => [team.id, team])
+    );
+  }, [teams]);
 
   function getTeamName(id) {
-    return cleanTitle(teamMap[id]?.title?.rendered) || `Команда ${id}`;
+    return (
+      cleanTitle(teamMap[id]?.title?.rendered) ||
+      `Команда ${id}`
+    );
   }
 
   function getScore(event, id) {
@@ -173,10 +293,58 @@ function App() {
     return score === null ? "—" : score;
   }
 
+  function TeamLogo({ id }) {
+    const team = teamMap[id];
+    const mediaId = team?.featured_media;
+    const url = mediaUrls[mediaId];
+
+    const initials = getTeamName(id)
+      .split(/[\s-]+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map(word => word[0])
+      .join("")
+      .toUpperCase();
+
+    return (
+      <span className="team-logo-wrap">
+        {url && (
+          <img
+            className="team-crest"
+            src={url}
+            alt=""
+            loading="lazy"
+            onError={e => {
+              e.currentTarget.style.display = "none";
+
+              const placeholder =
+                e.currentTarget.nextElementSibling;
+
+              if (placeholder) {
+                placeholder.style.display = "flex";
+              }
+            }}
+          />
+        )}
+
+        <span
+          className="team-crest-placeholder"
+          style={{ display: url ? "none" : "flex" }}
+        >
+          {initials || "⚽"}
+        </span>
+      </span>
+    );
+  }
+
   const sortedEvents = useMemo(() => {
     return [...events].sort((a, b) => {
-      const dateA = parseMatchDate(a.date)?.getTime() || 0;
-      const dateB = parseMatchDate(b.date)?.getTime() || 0;
+      const dateA =
+        parseMatchDate(a.date)?.getTime() || 0;
+
+      const dateB =
+        parseMatchDate(b.date)?.getTime() || 0;
+
       return dateB - dateA;
     });
   }, [events]);
@@ -187,7 +355,11 @@ function App() {
     if (filter === "upcoming") {
       list = list.filter(event => {
         const status = getMatchStatus(event);
-        return status === "upcoming" || status === "live";
+
+        return (
+          status === "upcoming" ||
+          status === "live"
+        );
       });
 
       list.sort((a, b) => {
@@ -199,7 +371,15 @@ function App() {
     }
 
     if (filter === "finished") {
-      list = list.filter(event => getMatchStatus(event) === "finished");
+      list = list.filter(
+        event => getMatchStatus(event) === "finished"
+      );
+    }
+
+    if (selectedDate) {
+      list = list.filter(
+        event => getDateKey(event.date) === selectedDate
+      );
     }
 
     if (search.trim()) {
@@ -212,12 +392,27 @@ function App() {
 
         const title = cleanTitle(event.title?.rendered);
 
-        return `${title} ${names}`.toLowerCase().includes(query);
+        return `${title} ${names}`
+          .toLowerCase()
+          .includes(query);
       });
     }
 
     return list;
-  }, [sortedEvents, filter, search, teamMap]);
+  }, [
+    sortedEvents,
+    filter,
+    search,
+    selectedDate,
+    teamMap
+  ]);
+
+  const statusLabels = {
+    upcoming: "Предстоящий",
+    live: "Матч идёт",
+    finished: "Матч завершён",
+    waiting: "Ожидаем результат"
+  };
 
   function MatchCard({ event }) {
     const ids = getTeamIds(event);
@@ -226,13 +421,6 @@ function App() {
 
     const status = getMatchStatus(event);
 
-    const statusLabels = {
-      upcoming: "Предстоящий",
-      live: "Матч идёт",
-      finished: "Матч завершён",
-      waiting: "Ожидаем результат"
-    };
-
     return (
       <article className="match-card">
         <div className="match-meta">
@@ -240,19 +428,29 @@ function App() {
             {dateFormat(event.date)} · {timeFormat(event.date)}
           </span>
 
-          <span className={`status ${status === "live" ? "live" : ""}`}>
+          <span
+            className={`status ${
+              status === "live" ? "live" : ""
+            }`}
+          >
             {statusLabels[status]}
           </span>
         </div>
 
         <div className="match-teams">
-          <div className="team-name">{getTeamName(home)}</div>
+          <div className="team-name">
+            <TeamLogo id={home} />
+            <span>{getTeamName(home)}</span>
+          </div>
 
           <div className="score">
             {getScore(event, home)} : {getScore(event, away)}
           </div>
 
-          <div className="team-name">{getTeamName(away)}</div>
+          <div className="team-name">
+            <TeamLogo id={away} />
+            <span>{getTeamName(away)}</span>
+          </div>
         </div>
 
         <div className="match-competition">
@@ -275,8 +473,11 @@ function App() {
     return (
       <div className="section-title">
         <h2>{title}</h2>
+
         {action && (
-          <button onClick={onClick}>{action} →</button>
+          <button onClick={onClick}>
+            {action} →
+          </button>
         )}
       </div>
     );
@@ -294,8 +495,12 @@ function App() {
         target="_blank"
         rel="noreferrer"
       >
-        <div className="news-date">{dateFormat(post.date)}</div>
+        <div className="news-date">
+          {dateFormat(post.date)}
+        </div>
+
         <h3>{cleanTitle(post.title?.rendered)}</h3>
+
         <span>Читать новость →</span>
       </a>
     );
@@ -305,14 +510,23 @@ function App() {
     const relevantEvents = [...events]
       .filter(event => {
         const status = getMatchStatus(event);
-        return status === "live" || status === "upcoming";
+
+        return (
+          status === "live" ||
+          status === "upcoming"
+        );
       })
       .sort((a, b) => {
         const statusA = getMatchStatus(a);
         const statusB = getMatchStatus(b);
 
-        if (statusA === "live" && statusB !== "live") return -1;
-        if (statusB === "live" && statusA !== "live") return 1;
+        if (statusA === "live" && statusB !== "live") {
+          return -1;
+        }
+
+        if (statusB === "live" && statusA !== "live") {
+          return 1;
+        }
 
         return (
           (parseMatchDate(a.date)?.getTime() || 0) -
@@ -325,9 +539,18 @@ function App() {
       <>
         <section className="welcome">
           <div>
-            <div className="eyebrow">ФУТБОЛЬНАЯ СИБИРЬ</div>
-            <h1>Всё о футболе в Сибири в одном месте</h1>
-            <p>Матчи, турниры, результаты и новости СФФ «Сибирь».</p>
+            <div className="eyebrow">
+              ФУТБОЛЬНАЯ СИБИРЬ
+            </div>
+
+            <h1>
+              Всё о футболе в Сибири в одном месте
+            </h1>
+
+            <p>
+              Матчи, турниры, результаты и новости СФФ «Сибирь».
+            </p>
+
             <button onClick={() => setPage("matches")}>
               Все матчи <span>→</span>
             </button>
@@ -360,10 +583,12 @@ function App() {
 
         {newsLoading ? (
           <Empty text="Загружаем новости…" />
-        ) : (
+        ) : news.length ? (
           news.slice(0, 3).map(post => (
             <NewsCard key={post.id} post={post} />
           ))
+        ) : (
+          <Empty text="Новостей пока нет" />
         )}
       </>
     );
@@ -380,6 +605,25 @@ function App() {
           value={search}
           onChange={e => setSearch(e.target.value)}
         />
+
+        <div className="date-filter">
+          <label htmlFor="match-date">
+            Выбрать дату
+          </label>
+
+          <input
+            id="match-date"
+            type="date"
+            value={selectedDate}
+            onChange={e => setSelectedDate(e.target.value)}
+          />
+
+          {selectedDate && (
+            <button onClick={() => setSelectedDate("")}>
+              Сбросить дату
+            </button>
+          )}
+        </div>
 
         <div className="filters">
           {[
@@ -415,6 +659,7 @@ function App() {
   function TablesPage() {
     const filtered = tables.filter(table => {
       const title = cleanTitle(table.title?.rendered);
+
       return (
         title &&
         title.toLowerCase().includes(search.trim().toLowerCase())
@@ -452,8 +697,13 @@ function App() {
               if (!rows.length) return null;
 
               return (
-                <section className="table-card" key={table.id}>
-                  <h3>{cleanTitle(table.title.rendered)}</h3>
+                <section
+                  className="table-card"
+                  key={table.id}
+                >
+                  <h3>
+                    {cleanTitle(table.title.rendered)}
+                  </h3>
 
                   <div className="table-scroll">
                     <table>
@@ -474,10 +724,12 @@ function App() {
                         {rows.map(([id, row]) => (
                           <tr key={id}>
                             <td>{row.pos}</td>
+
                             <td>
                               {cleanTitle(row.name) ||
                                 getTeamName(Number(id))}
                             </td>
+
                             <td>{row.p}</td>
                             <td>{row.two}</td>
                             <td>{row.d}</td>
@@ -521,45 +773,55 @@ function App() {
   }
 
   function MorePage() {
+    const links = [
+      {
+        title: "Официальный сайт",
+        description: "Новости и материалы СФФ «Сибирь»",
+        url: SITE_URL,
+        icon: "🌐"
+      },
+      {
+        title: "ВКонтакте",
+        description: "Сообщество СФФ «Сибирь»",
+        url: VK_URL,
+        icon: "ⓥ"
+      },
+      {
+        title: "MAX",
+        description: "Канал СФФ «Сибирь»",
+        url: MAX_URL,
+        icon: "✉"
+      },
+      {
+        title: "Трансляции",
+        description: "Эфиры на VK Видео",
+        url: VIDEO_CHANNEL,
+        icon: "▶"
+      }
+    ];
+
     return (
       <>
         <h1 className="page-heading">Ещё</h1>
 
-        <a
-          className="more-link"
-          href={SITE_URL}
-          target="_blank"
-          rel="noreferrer"
-        >
-          Официальный сайт СФФ «Сибирь» ↗
-        </a>
+        {links.map(item => (
+          <a
+            className="more-link"
+            href={item.url}
+            target="_blank"
+            rel="noreferrer"
+            key={item.title}
+          >
+            <span className="more-icon">{item.icon}</span>
 
-        <a
-          className="more-link"
-          href={VK_URL}
-          target="_blank"
-          rel="noreferrer"
-        >
-          ВКонтакте ↗
-        </a>
+            <span className="more-text">
+              <b>{item.title}</b>
+              <small>{item.description}</small>
+            </span>
 
-        <a
-          className="more-link"
-          href={MAX_URL}
-          target="_blank"
-          rel="noreferrer"
-        >
-          MAX ↗
-        </a>
-
-        <a
-          className="more-link"
-          href={VIDEO_CHANNEL}
-          target="_blank"
-          rel="noreferrer"
-        >
-          Трансляции ↗
-        </a>
+            <span className="more-arrow">↗</span>
+          </a>
+        ))}
       </>
     );
   }
@@ -569,13 +831,16 @@ function App() {
       <header className="topbar">
         <div className="brand">
           <img src={LOGO} alt="" />
+
           <div>
             <b>СФФ «Сибирь»</b>
             <small>Футбольное приложение</small>
           </div>
         </div>
 
-        <a href={SITE_URL} aria-label="Официальный сайт">↗</a>
+        <a href={SITE_URL} aria-label="Официальный сайт">
+          ↗
+        </a>
       </header>
 
       <main>
@@ -595,6 +860,7 @@ function App() {
               setPage(id);
               setSearch("");
               setFilter("all");
+              setSelectedDate("");
             }}
           >
             <span className="nav-dot">
@@ -603,6 +869,7 @@ function App() {
                 id === "tables" ? "🏆" :
                 id === "news" ? "▤" : "☰"}
             </span>
+
             {label}
           </button>
         ))}
