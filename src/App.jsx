@@ -2,9 +2,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 
 const API = "https://sff-siberia.ru/wp-json";
-
-const LOGO =
-  "https://sff-siberia.ru/wp-content/uploads/2025/09/cropped-sff_9-400x400.png";
+const LOGO = "https://sff-siberia.ru/wp-content/uploads/2025/09/cropped-sff_9-400x400.png";
 
 const SITE_URL = "https://sff-siberia.ru/";
 const VK_URL = "https://vk.com/sffsiberia";
@@ -17,7 +15,7 @@ const MATCH_DURATION = 105 * 60 * 1000;
 const MENU = [
   ["home", "Главная"],
   ["matches", "Матчи"],
-  ["tables", "Таблицы"],
+  ["tables", "Турниры"],
   ["news", "Новости"],
   ["more", "Ещё"]
 ];
@@ -26,7 +24,7 @@ async function getData(path) {
   const response = await fetch(`${API}${path}`);
 
   if (!response.ok) {
-    throw new Error("Ошибка загрузки");
+    throw new Error(`Ошибка загрузки: ${response.status}`);
   }
 
   return response.json();
@@ -42,6 +40,7 @@ function cleanTitle(value = "") {
   return decodeHTML(value)
     .replace(/<[^>]*>/g, "")
     .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
 }
 
@@ -56,7 +55,6 @@ function parseMatchDate(value) {
 
 function getDateKey(value) {
   const date = parseMatchDate(value);
-
   if (!date || isNaN(date.getTime())) return "";
 
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -66,8 +64,7 @@ function getDateKey(value) {
     day: "2-digit"
   }).formatToParts(date);
 
-  const get = type =>
-    parts.find(part => part.type === type)?.value;
+  const get = type => parts.find(part => part.type === type)?.value;
 
   return `${get("year")}-${get("month")}-${get("day")}`;
 }
@@ -75,9 +72,7 @@ function getDateKey(value) {
 function dateFormat(value) {
   const date = parseMatchDate(value);
 
-  if (!date || isNaN(date.getTime())) {
-    return "Дата уточняется";
-  }
+  if (!date || isNaN(date.getTime())) return "Дата уточняется";
 
   return date.toLocaleDateString("ru-RU", {
     day: "numeric",
@@ -99,9 +94,7 @@ function timeFormat(value) {
 }
 
 function getTeamIds(event) {
-  if (Array.isArray(event.teams)) {
-    return event.teams;
-  }
+  if (Array.isArray(event.teams)) return event.teams;
 
   if (event.teams && typeof event.teams === "object") {
     return Object.values(event.teams);
@@ -111,24 +104,14 @@ function getTeamIds(event) {
 }
 
 function getRawScore(event, id) {
-  const result =
-    event.main_results?.[id] ??
-    event.results?.[id];
+  const result = event.main_results?.[id] ?? event.results?.[id];
 
-  if (
-    result === undefined ||
-    result === null ||
-    result === ""
-  ) {
+  if (result === undefined || result === null || result === "") {
     return null;
   }
 
   if (typeof result === "object") {
-    const score =
-      result.goals ??
-      result.score ??
-      result.value;
-
+    const score = result.goals ?? result.score ?? result.value;
     return score === undefined || score === "" ? null : score;
   }
 
@@ -142,23 +125,38 @@ function getMatchStatus(event) {
   const homeScore = getRawScore(event, ids[0]);
   const awayScore = getRawScore(event, ids[1]);
 
-  if (homeScore !== null && awayScore !== null) {
-    return "finished";
-  }
+  if (homeScore !== null && awayScore !== null) return "finished";
 
-  if (!start || isNaN(start.getTime())) {
-    return "upcoming";
-  }
+  if (!start || isNaN(start.getTime())) return "upcoming";
 
   const difference = Date.now() - start.getTime();
 
   if (difference < 0) return "upcoming";
-
-  if (difference < MATCH_DURATION) {
-    return "live";
-  }
+  if (difference < MATCH_DURATION) return "live";
 
   return "waiting";
+}
+
+function getCompetition(event) {
+  const parts = [];
+
+  if (event.leagues && Array.isArray(event.leagues)) {
+    parts.push(...event.leagues);
+  }
+
+  if (event.seasons && Array.isArray(event.seasons)) {
+    parts.push(...event.seasons);
+  }
+
+  return parts;
+}
+
+function getMediaIds(teams) {
+  return [...new Set(
+    teams
+      .map(team => Number(team.featured_media))
+      .filter(id => id > 0)
+  )];
 }
 
 function App() {
@@ -170,7 +168,7 @@ function App() {
   const [news, setNews] = useState([]);
   const [mediaUrls, setMediaUrls] = useState({});
 
-  const [eventsLoading, setEventsLoading] = useState(true);
+  const [matchesLoading, setMatchesLoading] = useState(true);
   const [tablesLoading, setTablesLoading] = useState(true);
   const [newsLoading, setNewsLoading] = useState(true);
 
@@ -183,52 +181,29 @@ function App() {
   useEffect(() => {
     let cancelled = false;
 
-    // Матчи загружаются отдельно
-    getData("/sportspress/v2/events?per_page=100")
-      .then(data => {
-        if (!cancelled) {
-          setEvents(Array.isArray(data) ? data : []);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setError("Не удалось загрузить матчи.");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setEventsLoading(false);
-      });
+    async function loadMatches() {
+      try {
+        const [eventData, teamData] = await Promise.all([
+          getData("/sportspress/v2/events?per_page=100"),
+          getData("/sportspress/v2/teams?per_page=100")
+        ]);
 
-    // Команды и их логотипы
-    getData("/sportspress/v2/teams?per_page=100")
-      .then(async data => {
         if (cancelled) return;
 
-        const list = Array.isArray(data) ? data : [];
-        setTeams(list);
+        const eventList = Array.isArray(eventData) ? eventData : [];
+        const teamList = Array.isArray(teamData) ? teamData : [];
 
-        const ids = [
-          ...new Set(
-            list
-              .map(team => Number(team.featured_media))
-              .filter(id => id > 0)
-          )
-        ];
-
-        if (!ids.length) return;
-
-        // WordPress ограничивает количество элементов запроса
+        const mediaIds = getMediaIds(teamList);
         const batches = [];
 
-        for (let i = 0; i < ids.length; i += 50) {
-          batches.push(ids.slice(i, i + 50));
+        for (let i = 0; i < mediaIds.length; i += 50) {
+          batches.push(mediaIds.slice(i, i + 50));
         }
 
-        const allMedia = await Promise.all(
+        const mediaResults = await Promise.all(
           batches.map(batch =>
-            getData(
-              `/wp/v2/media?include=${batch.join(",")}&per_page=100`
-            ).catch(() => [])
+            getData(`/wp/v2/media?include=${batch.join(",")}&per_page=100`)
+              .catch(() => [])
           )
         );
 
@@ -236,56 +211,60 @@ function App() {
 
         const urls = {};
 
-        allMedia.flat().forEach(item => {
-          if (item.source_url) {
-            urls[item.id] = item.source_url;
-          }
+        mediaResults.flat().forEach(item => {
+          if (item.source_url) urls[item.id] = item.source_url;
         });
 
+        setEvents(eventList);
+        setTeams(teamList);
         setMediaUrls(urls);
-      })
-      .catch(() => {});
-
-    // Турнирные таблицы
-    getData("/sportspress/v2/tables?per_page=100")
-      .then(data => {
+      } catch (e) {
         if (!cancelled) {
-          setTables(Array.isArray(data) ? data : []);
+          setError("Не удалось загрузить матчи. Попробуйте обновить приложение.");
         }
-      })
-      .catch(() => {})
-      .finally(() => {
+      } finally {
+        if (!cancelled) setMatchesLoading(false);
+      }
+    }
+
+    async function loadTables() {
+      try {
+        const data = await getData("/sportspress/v2/tables?per_page=100");
+        if (!cancelled) setTables(Array.isArray(data) ? data : []);
+      } catch {
+        if (!cancelled) setTables([]);
+      } finally {
         if (!cancelled) setTablesLoading(false);
-      });
+      }
+    }
 
-    // Новости
-    getData("/wp/v2/posts?per_page=10")
-      .then(data => {
-        if (!cancelled) {
-          setNews(Array.isArray(data) ? data : []);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
+    async function loadNews() {
+      try {
+        const data = await getData("/wp/v2/posts?per_page=10");
+        if (!cancelled) setNews(Array.isArray(data) ? data : []);
+      } catch {
+        if (!cancelled) setNews([]);
+      } finally {
         if (!cancelled) setNewsLoading(false);
-      });
+      }
+    }
+
+    loadMatches();
+    loadTables();
+    loadNews();
 
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const teamMap = useMemo(() => {
-    return Object.fromEntries(
-      teams.map(team => [team.id, team])
-    );
-  }, [teams]);
+  const teamMap = useMemo(
+    () => Object.fromEntries(teams.map(team => [team.id, team])),
+    [teams]
+  );
 
   function getTeamName(id) {
-    return (
-      cleanTitle(teamMap[id]?.title?.rendered) ||
-      `Команда ${id}`
-    );
+    return cleanTitle(teamMap[id]?.title?.rendered) || "Команда";
   }
 
   function getScore(event, id) {
@@ -295,8 +274,7 @@ function App() {
 
   function TeamLogo({ id }) {
     const team = teamMap[id];
-    const mediaId = team?.featured_media;
-    const url = mediaUrls[mediaId];
+    const url = mediaUrls[team?.featured_media];
 
     const initials = getTeamName(id)
       .split(/[\s-]+/)
@@ -308,7 +286,7 @@ function App() {
 
     return (
       <span className="team-logo-wrap">
-        {url && (
+        {url ? (
           <img
             className="team-crest"
             src={url}
@@ -316,16 +294,11 @@ function App() {
             loading="lazy"
             onError={e => {
               e.currentTarget.style.display = "none";
-
-              const placeholder =
-                e.currentTarget.nextElementSibling;
-
-              if (placeholder) {
-                placeholder.style.display = "flex";
-              }
+              const placeholder = e.currentTarget.nextElementSibling;
+              if (placeholder) placeholder.style.display = "flex";
             }}
           />
-        )}
+        ) : null}
 
         <span
           className="team-crest-placeholder"
@@ -339,12 +312,8 @@ function App() {
 
   const sortedEvents = useMemo(() => {
     return [...events].sort((a, b) => {
-      const dateA =
-        parseMatchDate(a.date)?.getTime() || 0;
-
-      const dateB =
-        parseMatchDate(b.date)?.getTime() || 0;
-
+      const dateA = parseMatchDate(a.date)?.getTime() || 0;
+      const dateB = parseMatchDate(b.date)?.getTime() || 0;
       return dateB - dateA;
     });
   }, [events]);
@@ -355,13 +324,29 @@ function App() {
     if (filter === "upcoming") {
       list = list.filter(event => {
         const status = getMatchStatus(event);
-
-        return (
-          status === "upcoming" ||
-          status === "live"
-        );
+        return status === "upcoming" || status === "live";
       });
+    }
 
+    if (filter === "finished") {
+      list = list.filter(event => getMatchStatus(event) === "finished");
+    }
+
+    if (selectedDate) {
+      list = list.filter(event => getDateKey(event.date) === selectedDate);
+    }
+
+    if (search.trim()) {
+      const query = search.trim().toLowerCase();
+
+      list = list.filter(event => {
+        const names = getTeamIds(event).map(getTeamName).join(" ");
+        const title = cleanTitle(event.title?.rendered);
+        return `${title} ${names}`.toLowerCase().includes(query);
+      });
+    }
+
+    if (filter === "upcoming") {
       list.sort((a, b) => {
         return (
           (parseMatchDate(a.date)?.getTime() || 0) -
@@ -370,42 +355,8 @@ function App() {
       });
     }
 
-    if (filter === "finished") {
-      list = list.filter(
-        event => getMatchStatus(event) === "finished"
-      );
-    }
-
-    if (selectedDate) {
-      list = list.filter(
-        event => getDateKey(event.date) === selectedDate
-      );
-    }
-
-    if (search.trim()) {
-      const query = search.trim().toLowerCase();
-
-      list = list.filter(event => {
-        const names = getTeamIds(event)
-          .map(id => getTeamName(id))
-          .join(" ");
-
-        const title = cleanTitle(event.title?.rendered);
-
-        return `${title} ${names}`
-          .toLowerCase()
-          .includes(query);
-      });
-    }
-
     return list;
-  }, [
-    sortedEvents,
-    filter,
-    search,
-    selectedDate,
-    teamMap
-  ]);
+  }, [sortedEvents, filter, search, selectedDate, teamMap]);
 
   const statusLabels = {
     upcoming: "Предстоящий",
@@ -418,21 +369,13 @@ function App() {
     const ids = getTeamIds(event);
     const home = ids[0];
     const away = ids[1];
-
     const status = getMatchStatus(event);
 
     return (
       <article className="match-card">
         <div className="match-meta">
-          <span>
-            {dateFormat(event.date)} · {timeFormat(event.date)}
-          </span>
-
-          <span
-            className={`status ${
-              status === "live" ? "live" : ""
-            }`}
-          >
+          <span>{dateFormat(event.date)} · {timeFormat(event.date)}</span>
+          <span className={`status ${status === "live" ? "live" : ""}`}>
             {statusLabels[status]}
           </span>
         </div>
@@ -457,14 +400,19 @@ function App() {
           {cleanTitle(event.title?.rendered) || "Матч"}
         </div>
 
-        <a
-          className="match-link"
-          href={event.link}
-          target="_blank"
-          rel="noreferrer"
-        >
-          Страница матча <span>↗</span>
-        </a>
+        {status === "finished" ? (
+          event.link && (
+            <a className="match-link" href={event.link} target="_blank" rel="noreferrer">
+              Итоги матча <span>↗</span>
+            </a>
+          )
+        ) : status === "live" || status === "upcoming" ? (
+          <a className="match-link" href={event.link} target="_blank" rel="noreferrer">
+            Информация о матче <span>↗</span>
+          </a>
+        ) : (
+          <span className="match-link disabled">Результат уточняется</span>
+        )}
       </article>
     );
   }
@@ -473,12 +421,7 @@ function App() {
     return (
       <div className="section-title">
         <h2>{title}</h2>
-
-        {action && (
-          <button onClick={onClick}>
-            {action} →
-          </button>
-        )}
+        {action && <button onClick={onClick}>{action} →</button>}
       </div>
     );
   }
@@ -489,18 +432,9 @@ function App() {
 
   function NewsCard({ post }) {
     return (
-      <a
-        className="news-card"
-        href={post.link}
-        target="_blank"
-        rel="noreferrer"
-      >
-        <div className="news-date">
-          {dateFormat(post.date)}
-        </div>
-
+      <a className="news-card" href={post.link} target="_blank" rel="noreferrer">
+        <div className="news-date">{dateFormat(post.date)}</div>
         <h3>{cleanTitle(post.title?.rendered)}</h3>
-
         <span>Читать новость →</span>
       </a>
     );
@@ -510,23 +444,14 @@ function App() {
     const relevantEvents = [...events]
       .filter(event => {
         const status = getMatchStatus(event);
-
-        return (
-          status === "live" ||
-          status === "upcoming"
-        );
+        return status === "live" || status === "upcoming";
       })
       .sort((a, b) => {
         const statusA = getMatchStatus(a);
         const statusB = getMatchStatus(b);
 
-        if (statusA === "live" && statusB !== "live") {
-          return -1;
-        }
-
-        if (statusB === "live" && statusA !== "live") {
-          return 1;
-        }
+        if (statusA === "live" && statusB !== "live") return -1;
+        if (statusB === "live" && statusA !== "live") return 1;
 
         return (
           (parseMatchDate(a.date)?.getTime() || 0) -
@@ -539,54 +464,34 @@ function App() {
       <>
         <section className="welcome">
           <div>
-            <div className="eyebrow">
-              ФУТБОЛЬНАЯ СИБИРЬ
-            </div>
-
-            <h1>
-              Всё о футболе в Сибири в одном месте
-            </h1>
-
-            <p>
-              Матчи, турниры, результаты и новости СФФ «Сибирь».
-            </p>
-
+            <div className="eyebrow">ФУТБОЛЬНАЯ СИБИРЬ</div>
+            <h1>Всё о футболе в Сибири в одном месте</h1>
+            <p>Матчи, турниры, результаты и новости СФФ «Сибирь».</p>
             <button onClick={() => setPage("matches")}>
               Все матчи <span>→</span>
             </button>
           </div>
-
           <img src={LOGO} alt="СФФ Сибирь" />
         </section>
 
-        <SectionTitle
-          title="Матчи дня"
-          action="Все матчи"
-          onClick={() => setPage("matches")}
-        />
+        <SectionTitle title="Матчи дня" action="Все матчи" onClick={() => setPage("matches")} />
 
-        {eventsLoading ? (
-          <Empty text="Загружаем матчи…" />
+        {matchesLoading ? (
+          <Empty text="Загружаем матчи и эмблемы…" />
+        ) : error ? (
+          <Empty text={error} />
         ) : relevantEvents.length ? (
-          relevantEvents.map(event => (
-            <MatchCard key={event.id} event={event} />
-          ))
+          relevantEvents.map(event => <MatchCard key={event.id} event={event} />)
         ) : (
           <Empty text="Актуальных матчей пока нет" />
         )}
 
-        <SectionTitle
-          title="Последние новости"
-          action="Все новости"
-          onClick={() => setPage("news")}
-        />
+        <SectionTitle title="Последние новости" action="Все новости" onClick={() => setPage("news")} />
 
         {newsLoading ? (
           <Empty text="Загружаем новости…" />
         ) : news.length ? (
-          news.slice(0, 3).map(post => (
-            <NewsCard key={post.id} post={post} />
-          ))
+          news.slice(0, 3).map(post => <NewsCard key={post.id} post={post} />)
         ) : (
           <Empty text="Новостей пока нет" />
         )}
@@ -607,21 +512,15 @@ function App() {
         />
 
         <div className="date-filter">
-          <label htmlFor="match-date">
-            Выбрать дату
-          </label>
-
+          <label htmlFor="match-date">Выбрать дату</label>
           <input
             id="match-date"
             type="date"
             value={selectedDate}
             onChange={e => setSelectedDate(e.target.value)}
           />
-
           {selectedDate && (
-            <button onClick={() => setSelectedDate("")}>
-              Сбросить дату
-            </button>
+            <button onClick={() => setSelectedDate("")}>Сбросить дату</button>
           )}
         </div>
 
@@ -641,14 +540,12 @@ function App() {
           ))}
         </div>
 
-        {eventsLoading ? (
-          <Empty text="Загружаем матчи…" />
+        {matchesLoading ? (
+          <Empty text="Загружаем матчи и эмблемы…" />
         ) : error ? (
           <Empty text={error} />
         ) : visibleEvents.length ? (
-          visibleEvents.map(event => (
-            <MatchCard key={event.id} event={event} />
-          ))
+          visibleEvents.map(event => <MatchCard key={event.id} event={event} />)
         ) : (
           <Empty text="Матчи не найдены" />
         )}
@@ -659,11 +556,7 @@ function App() {
   function TablesPage() {
     const filtered = tables.filter(table => {
       const title = cleanTitle(table.title?.rendered);
-
-      return (
-        title &&
-        title.toLowerCase().includes(search.trim().toLowerCase())
-      );
+      return title && title.toLowerCase().includes(search.trim().toLowerCase());
     });
 
     return (
@@ -678,32 +571,19 @@ function App() {
         />
 
         {tablesLoading ? (
-          <Empty text="Загружаем таблицы…" />
+          <Empty text="Загружаем турниры…" />
         ) : (
           <>
             {filtered.map(table => {
               const rows = Object.entries(table.data || {})
-                .filter(([key, row]) =>
-                  key !== "0" &&
-                  row &&
-                  typeof row === "object"
-                )
-                .sort(
-                  (a, b) =>
-                    Number(a[1].pos || 999) -
-                    Number(b[1].pos || 999)
-                );
+                .filter(([key, row]) => key !== "0" && row && typeof row === "object")
+                .sort((a, b) => Number(a[1].pos || 999) - Number(b[1].pos || 999));
 
               if (!rows.length) return null;
 
               return (
-                <section
-                  className="table-card"
-                  key={table.id}
-                >
-                  <h3>
-                    {cleanTitle(table.title.rendered)}
-                  </h3>
+                <section className="table-card" key={table.id}>
+                  <h3>{cleanTitle(table.title.rendered)}</h3>
 
                   <div className="table-scroll">
                     <table>
@@ -719,17 +599,11 @@ function App() {
                           <th>О</th>
                         </tr>
                       </thead>
-
                       <tbody>
                         {rows.map(([id, row]) => (
                           <tr key={id}>
                             <td>{row.pos}</td>
-
-                            <td>
-                              {cleanTitle(row.name) ||
-                                getTeamName(Number(id))}
-                            </td>
-
+                            <td>{cleanTitle(row.name) || getTeamName(Number(id))}</td>
                             <td>{row.p}</td>
                             <td>{row.two}</td>
                             <td>{row.d}</td>
@@ -745,9 +619,7 @@ function App() {
               );
             })}
 
-            {!filtered.length && (
-              <Empty text="Турниры не найдены" />
-            )}
+            {!filtered.length && <Empty text="Турниры не найдены" />}
           </>
         )}
       </>
@@ -762,9 +634,7 @@ function App() {
         {newsLoading ? (
           <Empty text="Загружаем новости…" />
         ) : news.length ? (
-          news.map(post => (
-            <NewsCard key={post.id} post={post} />
-          ))
+          news.map(post => <NewsCard key={post.id} post={post} />)
         ) : (
           <Empty text="Новостей пока нет" />
         )}
@@ -805,20 +675,12 @@ function App() {
         <h1 className="page-heading">Ещё</h1>
 
         {links.map(item => (
-          <a
-            className="more-link"
-            href={item.url}
-            target="_blank"
-            rel="noreferrer"
-            key={item.title}
-          >
+          <a className="more-link" href={item.url} target="_blank" rel="noreferrer" key={item.title}>
             <span className="more-icon">{item.icon}</span>
-
             <span className="more-text">
               <b>{item.title}</b>
               <small>{item.description}</small>
             </span>
-
             <span className="more-arrow">↗</span>
           </a>
         ))}
@@ -831,16 +693,12 @@ function App() {
       <header className="topbar">
         <div className="brand">
           <img src={LOGO} alt="" />
-
           <div>
             <b>СФФ «Сибирь»</b>
             <small>Футбольное приложение</small>
           </div>
         </div>
-
-        <a href={SITE_URL} aria-label="Официальный сайт">
-          ↗
-        </a>
+        <a href={SITE_URL} aria-label="Официальный сайт">↗</a>
       </header>
 
       <main>
@@ -869,7 +727,6 @@ function App() {
                 id === "tables" ? "🏆" :
                 id === "news" ? "▤" : "☰"}
             </span>
-
             {label}
           </button>
         ))}
